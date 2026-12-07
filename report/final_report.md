@@ -38,8 +38,8 @@ Main measured results:
   fused optimizer give nothing measurable (1.00×, 1.01×) — `results/week4/ablation.csv`.
 
 The most important conclusion: **each optimization paid only while it targeted the current bottleneck**.
-The bottleneck moved from JPEG decoding (CPU) to CPU preprocessing, then to the CPU CNN, then to GPU
-preprocessing, and finally to GPU convolution compute, where it is now.
+The bottleneck moved from JPEG decoding (CPU) to the CPU CNN, then to CPU preprocessing in the single-core
+loader, then to GPU preprocessing, and finally to GPU convolution compute, where it is now.
 
 # 2. Problem and pipeline description
 
@@ -122,10 +122,10 @@ validated, and then re-profiled.
 | # | Change | Motivation (measured) | Expected | Measured | Trade-off |
 |---|---|---|---|---|---|
 | 1 | **Decoded-image cache** (decode + resize once into a memory-mapped uint8 `.npy`) | loading = 65.4 % (sec. 4) | ≤ 2.89× end-to-end | loading 1,807× (64 img, `timing.csv`); 5-epoch CPU run 428 → 281 s (1.53×) | +0.45 GB disk at 224 px; one-time build 21 s; cache keyed by (image list, size) |
-| 2 | **Batched GPU preprocessing** (OpenCV-exact LAB CLAHE, one `scatter_add_` for all tiles) | once loading is gone, CPU CLAHE is the next stage | 10–20× on the stage | 17.3× (64 img), 15.4× (128 img); **bit-exact** | custom code, needs CUDA |
+| 2 | **Batched GPU preprocessing** (OpenCV-exact LAB CLAHE, one `scatter_add_` for all tiles) | once training runs on the GPU (4), CPU CLAHE in the loader is the next stage | 10–20× on the stage | 17.3× (64 img), 15.4× (128 img); **bit-exact** | custom code, needs CUDA |
 | 3 | **uint8 host→device copies** instead of float32 | 4× fewer bytes per batch | ≤ 4× on the copy | 3.9× (`results/week2/h2d.csv`) | — |
 | 4 | **Training on the GPU** | CPU CNN = 46 img/s after (1) | > 10× | device effect alone 25.6× per epoch (machine C) | — |
-| 5 | **GPU-resident data + precompute** | after (4) the loader (1 CPU core on Colab) feeds the GPU | remove all per-epoch PCIe traffic | ablation: 1.23× and 1.17× (sec. 7.4) | +1.5 GB GPU memory (fp16 tensors of all splits) |
+| 5 | **GPU-resident data + precompute** | after (4) the loader (1 CPU core on Colab) feeds the GPU | remove all per-epoch PCIe traffic | ablation: 1.23× and 1.17× (sec. 7.4) | +1.5 GB GPU memory (fp16 tensors of the training and validation splits) |
 | 6 | **AMP + `channels_last` + cuDNN benchmark + fused AdamW** | once compute-bound, use Tensor Cores | 2× | 2.3× on the reference CNN (Week 3); AMP alone 4.54× on ResNet-18 at 320 px | numerical: fp16 activations |
 | 7 | **Model redesign**: ResNet-18 pretrained, cosine LR, 320 px, batch 64 | reference CNN plateaus at val F1 ≈ 0.33 | + quality | val F1 0.33 → 0.58; test 0.31 → 0.59 | 3.6× FLOPs/image at 224 px, 2× pixels at 320 px |
 | 8 | Prefetcher (side-stream copies) | overlap copies | small | no gain (3.92 → 3.97 s) | kept out of the final design |
@@ -145,7 +145,9 @@ epochs overfit; **cost** — sections 7.1–7.4; **controlled comparison** — s
   Without it an 8192² matmul "takes" 0.21 ms instead of 90.1 ms (`results/sync_demo.json`).
 - **Warm-up.** `gpu_warmup()` keeps copies and matmuls in flight for 3 s before GPU benchmarks (a laptop
   GPU idles at PCIe Gen1); each end-to-end configuration has one discarded warm-up run (page cache,
-  cuDNN autotuning, pretrained-weight download, cache build).
+  cuDNN autotuning, pretrained-weight download, cache build). This is why the cold epoch of the timed
+  GPU runs (4.36 s) equals the steady epoch; training runs without this warm-up have a longer cold epoch
+  (5.1 s on the T4, section 7.6).
 - **Timing boundaries.** *Setup* (config, loaders, cache build or GPU upload, precompute, model);
   *cold epoch* (epoch 0); *steady epoch* = mean of epochs 1–4, **train + validation**, transfers included;
   *total 5-epoch* = setup + cold + 4 × steady. One-time costs are always reported separately.
@@ -271,14 +273,14 @@ evaluated each checkpoint **once** on the 450 test images. A lock file records t
 | Validation macro-F1 of the same checkpoints | 0.327 | 0.562 |
 | Within one grade (ordinal, see below) | 0.636 ± 0.027 | **0.943 ± 0.010** |
 | Quadratic weighted kappa (ordinal, see below) | 0.335 ± 0.026 | **0.835 ± 0.007** |
-| Confusion matrix | Fig. 6 (`results/week4/confusion_baseline.json`) | Fig. 6 (`confusion_final.json`) |
+| Confusion matrix | Fig. 3 (`results/week4/confusion_baseline.json`) | Fig. 3 (`confusion_final.json`) |
 
 Macro-precision/recall/F1 are the unweighted means over the five grades of the one-vs-rest
 precision, recall and F1 (scikit-learn, `average="macro"`); with near-balanced classes accuracy is informative,
 but macro-F1 exposes the class the baseline ignores: **grade 2 is almost never predicted by the baseline
 (recall 0.01)**, as already seen on validation in Week 1. The final model predicts all grades.
 
-![Figure 6 — Test confusion matrices, 3 seeds summed, % of each true grade.](../results/figures/fig6_confusion.png)
+![Figure 3 — Test confusion matrices, 3 seeds summed, % of each true grade.](../results/figures/fig6_confusion.png)
 
 The final model's errors are almost all **between adjacent grades** (0↔1, 1↔2, 2↔3, 3↔4): no grade-4
 image is predicted as 0, 1 or 2, while the baseline sends 16 % of grade-4 images to grade 0. The weakest
@@ -297,9 +299,9 @@ had already saved (`python scripts/ordinal_metrics.py` → `results/week4/ordina
 was re-run and no decision depends on them. The final model is wrong on 40 % of images but off by two
 grades or more on only 5.7 % (baseline 36.4 %), and its kappa rises from 0.33 to 0.84.
 
-![Figure 3 — Validation macro-F1 vs steady epoch time for every Week 3 configuration (dots), and the test F1 of the baseline and final model (stars).](../results/figures/fig3_accuracy_vs_time.png)
+![Figure 4 — Validation macro-F1 vs steady epoch time for every Week 3 configuration (dots), and the test F1 of the baseline and final model (stars).](../results/figures/fig3_accuracy_vs_time.png)
 
-## 7.4 Ablation (A7.6, Figure 4)
+## 7.4 Ablation (A7.6, Figure 5)
 
 `scripts/week4_ablation.py`: from `configs/optimized.yaml`, **one optimization off at a time** (plus one
 clearly defined combination), 3 seeds, same GPU session, the full configuration re-run as reference.
@@ -315,7 +317,7 @@ clearly defined combination), 3 seeds, same GPU session, the full configuration 
 | `cudnn_benchmark_off` | cuDNN autotuning | 4.34 ± 0.00 | 1.00× | 3,334 | 0.576 ± 0.015 |
 | `input_pipeline_off` | resident **and** GPU preprocessing (CPU CLAHE in workers) | 16.09 ± 0.07 | **3.70×** | 1,877 | 0.566 ± 0.020 |
 
-![Figure 4 — Ablation from the final configuration (mean ± std over 3 seeds).](../results/figures/fig4_ablation.png)
+![Figure 5 — Ablation from the final configuration (mean ± std over 3 seeds).](../results/figures/fig4_ablation.png)
 
 - **AMP is the largest single contributor (4.54×) and halves memory (7.4 → 3.4 GB).** The profile shows
   why: the step is compute-bound, and fp16 is the only way to use the T4's Tensor Cores (65 TFLOPS fp16 vs
@@ -338,12 +340,12 @@ clearly defined combination), 3 seeds, same GPU session, the full configuration 
   (DataLoader shuffle vs GPU `randperm`). `amp_off` and `fused_adamw_off` change floating-point
   arithmetic, hence different, not worse, results within the seed spread (seed 42 of `amp_off`: 0.49).
 
-## 7.5 Resource utilization (Figure 5)
+## 7.5 Resource utilization (Figure 6)
 
-![Figure 5 — CPU, GPU and memory over time: baseline (machine L) and final run (machine C).](../results/figures/fig5_resources.png)
+![Figure 6 — CPU, GPU and memory over time: baseline (machine L) and final run (machine C).](../results/figures/fig5_resources.png)
 
 The baseline uses the CPU at ~55 % on average with large dips (workers waiting on decode) and the GPU not
-at all. The optimized run keeps the **GPU at 95 % utilization** on average (nvidia-smi samples of `full_s42`; the dips are the
+at all. The optimized run keeps the **GPU at 95 % utilization** on average (nvidia-smi samples of `full_s42`, the whole run; the profiler's 99.6 % busy covers training steps only; the dips are the
 validation pass and checkpoint saves), up to 3.9 GB of GPU memory (driver view) and 2.3 GB of host RAM;
 the single CPU core only launches kernels.
 
@@ -425,7 +427,7 @@ the small reference CNN launch-bound (CUDA graphs gave 1.64× on it, nothing on 
 kernels/step average 388 µs); and transfers, until data was made resident: 21.3 MiB per step is only
 1.85 ms on PCIe, but the per-step GPU preprocessing behind it was 23.7 ms.
 
-**Did the bottleneck shift?** Five times: JPEG decode (CPU) → CPU CNN (after the cache) → CPU
+**Did the bottleneck shift?** Four times: JPEG decode (CPU) → CPU CNN (after the cache) → CPU
 preprocessing in the single-core loader (after the move to GPU) → GPU preprocessing (after GPU
 preprocessing, Week 3) → **GPU convolution / batch norm / pooling compute** (now, idle 0.4 %).
 
@@ -495,8 +497,8 @@ Measuring first changed every decision: the obvious target (move the CNN to the 
 bottleneck; JPEG decoding was, and a CPU cache removed it. Each later optimization paid only once the
 bottleneck had moved to it (AMP: 0× while input-bound, 4.5× once compute-bound). The final pipeline is
 **60.7× faster end-to-end** than the baseline on the same machine once the image cache exists (≈ 10.6× for
-the very first run, which builds it), **doubles test macro-F1 (0.31 → 0.59)**,
-keeps the GPU busy 99.6 % of the time, and every claim is backed by a file in `results/`.
+the very first run, which builds it), **nearly doubles test macro-F1 (0.31 → 0.59)**,
+keeps the GPU busy 99.6 % of each training step (95 % over the whole run, validation and checkpoints included), and every claim is backed by a file in `results/`.
 
 Future work, from the remaining profile: (1) replace the stem max-pool (12.5 % of GPU time; its NHWC
 backward is slow on the T4) by a strided convolution or test an NCHW pool inside the NHWC model;
