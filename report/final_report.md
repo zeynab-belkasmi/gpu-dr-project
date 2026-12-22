@@ -283,8 +283,8 @@ but macro-F1 exposes the class the baseline ignores: **grade 2 is almost never p
 ![Figure 3 — Test confusion matrices, 3 seeds summed, % of each true grade.](../results/figures/fig6_confusion.png)
 
 The final model's errors are almost all **between adjacent grades** (0↔1, 1↔2, 2↔3, 3↔4): no grade-4
-image is predicted as 0, 1 or 2, while the baseline sends 16 % of grade-4 images to grade 0. The weakest
-point is grade 0 (42 % predicted as grade 1). The test F1 (0.590) is slightly *above* the validation F1 of
+image is predicted as 0 or 1 and only one is predicted as 2 (of 261, 3 seeds summed), while the baseline
+sends 16 % of grade-4 images to grade 0. The weakest point is grade 0 (42 % predicted as grade 1). The test F1 (0.590) is slightly *above* the validation F1 of
 the same checkpoints (0.562) and within the seed spread: no sign that the ~20 configurations compared on
 validation in Week 3 over-fitted the validation set.
 
@@ -554,9 +554,11 @@ the implicit-GEMM fp16 NHWC kernels autotuning would pick. Earlier, the prefetch
 copy it hides was < 2 % of a step).
 
 **Defense, six questions.** (1) Principal bottleneck: JPEG decode + resize, 65.4 % of the baseline epoch
-(cProfile, `profile_stages.json`). (2) Greatest end-to-end improvement: on the CPU, the cache; on the
-GPU, mixed precision (4.54× in the ablation), after the data path was fixed. (3) Less than expected:
-prefetcher, fused AdamW, cuDNN autotuning, and AMP while input-bound. (4) Quality: test macro-F1
+(cProfile, `profile_stages.json`). (2) Greatest end-to-end improvement: moving training to
+the GPU, 25.6× per steady epoch for the same model with the cache already in place (200.3 s → 7.8 s, section
+7.1); then mixed precision, the largest contributor inside the final configuration (4.54× in the ablation).
+The cache removed the first bottleneck but alone gives only 1.53× end-to-end (5 CPU epochs, machine L).
+(3) Less than expected: prefetcher, fused AdamW, cuDNN autotuning, and AMP while input-bound. (4) Quality: test macro-F1
 0.313 → 0.590 (quadratic weighted kappa 0.33 → 0.84, 94 % within one grade), from the model/input
 redesign, not from the speed optimizations (ablation). (5) Remaining
 bottleneck: GPU compute — convolutions 50 %, batch norm 19 %, elementwise 17 %, max-pool 12.5 %; GPU idle
