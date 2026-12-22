@@ -132,7 +132,7 @@ Détail complet (versions, drivers, threads, disque) : [`environment/hardware_so
 ## Installation
 
 ```bash
-git clone https://github.com/zeynabbelkasmi/gpu-dr-project.git
+git clone https://github.com/zeynab-belkasmi/gpu-dr-project.git
 cd gpu-dr-project
 python -m venv .venv
 # Windows : .venv\Scripts\activate    |   Linux/macOS : source .venv/bin/activate
